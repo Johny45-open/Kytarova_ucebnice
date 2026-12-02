@@ -46,8 +46,17 @@ class MidiChordPlayer {
         res = await _prepare(byte);
       }
       debugPrint('MIDI prepare: $res');
-      ready = (res == 'ok');
-      error = ready ? null : res;
+      // Android vrací success(null), iOS text ("Prepared Sound Font"),
+      // Windows 'ok'. Úspěch je cokoliv kromě chybového řetězce;
+      // PlatformException z result.error jde do catch níže.
+      if (res != null &&
+          (res == 'not_open' || res.startsWith('error'))) {
+        ready = false;
+        error = res;
+      } else {
+        ready = true;
+        error = null;
+      }
       return ready;
     } on MissingPluginException catch (e) {
       ready = false;
