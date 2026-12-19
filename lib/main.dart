@@ -1234,6 +1234,9 @@ mixin ChordActions<T extends StatefulWidget> on State<T> {
     showDialog(
       context: context,
       builder: (dialogContext) => AlertDialog(
+        // Na Androidu by čtečka jinak ohlásila jen výchozí popisek dialogu
+        // („Upozornění“) místo otázky; semanticLabel ho přepíše.
+        semanticLabel: 'Smazat akord $name? Hmat: $desc',
         title: Text('Smazat $name?'),
         content: Text('Hmat: $desc'),
         actions: [
@@ -1532,6 +1535,9 @@ class _ChordNameDialogState extends State<_ChordNameDialog> {
   @override
   Widget build(BuildContext context) {
     return AlertDialog(
+      // Na Androidu by čtečka jinak ohlásila jen výchozí popisek dialogu
+      // („Upozornění“); název dialogu ho přepíše.
+      semanticLabel: widget.title,
       title: Text(widget.title),
       content: Column(
         mainAxisSize: MainAxisSize.min,

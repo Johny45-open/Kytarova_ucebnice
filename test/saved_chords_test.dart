@@ -97,6 +97,34 @@ void main() {
     expect(find.textContaining('smazán'), findsOneWidget);
   });
 
+  testWidgets('Smazání: dialog hlásí otázku, ne jen „Upozornění“', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: SavedChordsPage()));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Smazat akord Em'));
+    await tester.pumpAndSettle();
+
+    final dialog = tester.widget<AlertDialog>(find.byType(AlertDialog));
+    expect(
+      dialog.semanticLabel,
+      'Smazat akord Em? Hmat: '
+      '${SavedChord('Em', [0, 2, 2, 0, 0, 0]).fullDescription}',
+    );
+    expect(dialog.semanticLabel, isNot('Upozornění'));
+  });
+
+  testWidgets('Přejmenování: dialog hlásí akord, ne jen „Upozornění“', (tester) async {
+    await tester.pumpWidget(const MaterialApp(home: SavedChordsPage()));
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.byTooltip('Přejmenovat akord G'));
+    await tester.pumpAndSettle();
+
+    final dialog = tester.widget<AlertDialog>(find.byType(AlertDialog));
+    expect(dialog.semanticLabel, 'Přejmenovat akord G');
+    expect(dialog.semanticLabel, isNot('Upozornění'));
+  });
+
   testWidgets('Tap na řádek načte hmat do editoru', (tester) async {
     await tester.pumpWidget(const MaterialApp(home: SavedChordsPage()));
     await tester.pumpAndSettle();
