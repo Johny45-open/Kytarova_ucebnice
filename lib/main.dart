@@ -4,6 +4,8 @@ import 'dart:io' show Platform;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_localizations/flutter_localizations.dart';
+import 'package:flutter/semantics.dart';
+import 'services/backup_service.dart';
 import 'services/chord_storage.dart';
 import 'services/feedback.dart';
 import 'services/midi_player.dart';
@@ -122,6 +124,15 @@ class _MainMenuPageState extends State<MainMenuPage> {
     if (mounted) setState(() {});
   }
 
+  Future<void> _openBackup() async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => const BackupRestoreWizard(),
+    );
+    if (!mounted) return;
+    await _loadChords();
+  }
+
   @override
   Widget build(BuildContext context) {
     return Scaffold(
@@ -169,6 +180,12 @@ class _MainMenuPageState extends State<MainMenuPage> {
             trailing: const Icon(Icons.chevron_right),
             onTap: _openSavedChords,
           ),
+          ListTile(
+            leading: const Icon(Icons.backup),
+            title: const Text('Záloha a obnova'),
+            subtitle: const Text('Zkopírujte akordy nebo obnovte zálohu'),
+            onTap: _openBackup,
+          ),
         ],
       ),
     );
@@ -192,6 +209,553 @@ class _MainMenuPageState extends State<MainMenuPage> {
     final chords = '$c ${_chordCountWord(c)}';
     if (f == 0) return '$chords k dispozici';
     return '$chords v $f ${_folderCountWord(f)}';
+  }
+}
+
+enum _BackupMode { backup, restore }
+
+/// Přístupný průvodce zálohy a obnovy uložených akordů.
+///
+/// Záloha je text JSON, který lze zkopírovat do poznámek, e-mailu nebo
+/// do souboru. Průvodce má standardní AlertDialog, autofocus na první
+/// ovladatelný prvek a explicitní oznámení pro odečítač obrazovky.
+class BackupRestoreWizard extends StatefulWidget {
+  const BackupRestoreWizard({super.key});
+
+  @override
+  State<BackupRestoreWizard> createState() => _BackupRestoreWizardState();
+}
+
+class _BackupRestoreWizardState extends State<BackupRestoreWizard> {
+  static const String _dialogLabel = 'Záloha a obnova uložených akordů';
+
+  _BackupMode? _mode;
+  int _step = 0;
+  final TextEditingController _restoreController = TextEditingController();
+  String _backupText = '';
+  ChordLibrary? _parsedBackup;
+  String? _error;
+  String _status = '';
+  bool _busy = false;
+  bool _showBackupText = false;
+
+  @override
+  void initState() {
+    super.initState();
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) _announce(_guideText());
+    });
+  }
+
+  @override
+  void dispose() {
+    _restoreController.dispose();
+    super.dispose();
+  }
+
+  String get _title {
+    final mode = _mode;
+    if (mode == null) return 'Záloha a obnova';
+    return switch (mode) {
+      _BackupMode.backup => switch (_step) {
+          1 => 'Co obsahuje záloha',
+          2 => 'Záloha ve schránce',
+          _ => 'Uložte text zálohy',
+        },
+      _BackupMode.restore => switch (_step) {
+          1 => 'Vložte text zálohy',
+          2 => 'Ověřená záloha',
+          _ => 'Data byla obnovena',
+        },
+    };
+  }
+
+  String _guideText() {
+    final mode = _mode;
+    if (mode == null) {
+      return 'Co chcete udělat? Zálohovat uložené akordy nebo obnovit zálohu.';
+    }
+    return switch (mode) {
+      _BackupMode.backup => switch (_step) {
+          1 => 'Záloha obsahuje vaše uložené akordy a složky. Text se zkopíruje do schránky; vložte ho do poznámek nebo do souboru a uložte ho na bezpečném místě.',
+          2 => _status.isEmpty ? 'Text zálohy je připravený.' : _status,
+          _ => 'Zkopírujte text zálohy a uložte ho někam, kde ho později najdete. Bez zálohy nemůžete obnovit akordy.',
+        },
+      _BackupMode.restore => switch (_step) {
+          1 => 'Vložte do pole text zálohy, který jste předtím zkopírovali. Aktuální akordy a složky budou nahrazeny.',
+          2 => 'Záloha je platná. Obnova nahradí aktuální akordy a složky; této akce nemožné vrátit zpět.',
+          _ => 'Data byla obnovena. Zkontrolujte seznam uložených akordů.',
+        },
+    };
+  }
+
+  Future<void> _announce(String message) async {
+    await Future<void>.delayed(const Duration(milliseconds: 400));
+    if (!mounted) return;
+    try {
+      SemanticsService.sendAnnouncement(
+        View.of(context),
+        message,
+        TextDirection.ltr,
+      );
+    } catch (_) {
+      // Oznámení je best-effort; text zůstane v dialogu.
+    }
+  }
+
+  void _choose(_BackupMode mode) {
+    setState(() {
+      _mode = mode;
+      _step = 1;
+      _error = null;
+      _status = '';
+      _showBackupText = false;
+    });
+    _announce(_guideText());
+  }
+
+  Future<void> _startBackup() async {
+    if (_mode != _BackupMode.backup || _busy) return;
+    setState(() {
+      _busy = true;
+      _error = null;
+      _status = '';
+    });
+
+    try {
+      final library = ChordLibrary(
+        folders: myChordFolders,
+        chords: mySavedChords,
+      );
+      final text = encodeBackup(library);
+      var copied = false;
+      try {
+        await Clipboard.setData(ClipboardData(text: text));
+        copied = true;
+      } catch (_) {
+        copied = false;
+      }
+      if (!mounted) return;
+      setState(() {
+        _backupText = text;
+        _busy = false;
+        _step = 2;
+        _status = copied
+            ? 'Text zálohy je v schránce. Můžete ho vložit do poznámek nebo do souboru.'
+            : 'Do schránky se nepodařilo zkopírovat text. Zobrazte ho a zkopírujte ho ručně.';
+        if (!copied) _error = _status;
+      });
+      _announce('${_guideText()} ${_error ?? _status}');
+    } catch (_) {
+      if (!mounted) return;
+      setState(() {
+        _busy = false;
+        _error = 'Zálohu se nepodařilo vytvořit. Zkuste to znovu.';
+      });
+      _announce(_error!);
+    }
+  }
+
+  void _nextBackupStep() {
+    setState(() {
+      _step = 3;
+      _status = '';
+    });
+    _announce(_guideText());
+  }
+
+  Future<void> _verifyRestore() async {
+    final raw = _restoreController.text.trim();
+    if (raw.isEmpty) {
+      setState(() => _error = 'Vložte text zálohy do pole.');
+      _announce(_error!);
+      return;
+    }
+    try {
+      final library = decodeBackup(raw);
+      if (!mounted) return;
+      setState(() {
+        _parsedBackup = library;
+        _error = null;
+        _step = 2;
+        _status = '';
+      });
+      _announce('${_guideText()} ${backupSummary(library)}');
+    } on BackupFormatException catch (e) {
+      if (!mounted) return;
+      setState(() => _error = e.message);
+      _announce(_error!);
+    } catch (_) {
+      if (!mounted) return;
+      const message = 'Text zálohy nemá platný formát.';
+      setState(() => _error = message);
+      _announce(message);
+    }
+  }
+
+  Future<void> _restore() async {
+    final backup = _parsedBackup;
+    if (backup == null) return;
+    final oldChords = mySavedChords;
+    final oldFolders = myChordFolders;
+    mySavedChords = List<SavedChord>.from(backup.chords);
+    myChordFolders = List<ChordFolder>.from(backup.folders);
+    try {
+      await ChordStorage().saveLibrary(
+        ChordLibrary(folders: myChordFolders, chords: mySavedChords),
+      );
+    } catch (_) {
+      mySavedChords = oldChords;
+      myChordFolders = oldFolders;
+      if (!mounted) return;
+      const message = 'Obnova se nepodařila uložit. Zůstaaly předchozí data.';
+      setState(() {
+        _error = message;
+        _step = 2;
+        _status = '';
+      });
+      _announce(message);
+      return;
+    }
+    if (!mounted) return;
+    setState(() {
+      _step = 3;
+      _error = null;
+      _status = 'Data byla obnovena.';
+    });
+    _announce('${_guideText()} ${backupSummary(backup)}');
+  }
+
+  void _backToRestoreInput() {
+    setState(() {
+      _step = 1;
+      _parsedBackup = null;
+      _error = null;
+      _status = '';
+    });
+    _announce(_guideText());
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final mode = _mode;
+    if (mode == null) {
+      return _buildDialog(content: _chooserContent(), actions: _chooserActions());
+    }
+    return switch (mode) {
+      _BackupMode.backup => _buildDialog(
+          content: _backupContent(),
+          actions: _backupActions(),
+        ),
+      _BackupMode.restore => _buildDialog(
+          content: _restoreContent(),
+          actions: _restoreActions(),
+        ),
+    };
+  }
+
+  Widget _buildDialog({
+    required Widget content,
+    required List<Widget> actions,
+  }) {
+    return AlertDialog(
+      semanticLabel: _dialogLabel,
+      title: Text(_title),
+      content: SingleChildScrollView(child: content),
+      actions: [
+        SizedBox(width: double.infinity, child: Wrap(alignment: WrapAlignment.end, children: actions)),
+      ],
+    );
+  }
+
+  Widget _chooserContent() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text('Co chcete udělat?'),
+        const SizedBox(height: 12),
+        const Text(
+          'Záloha obsahuje vaše uložené akordy a složky. '
+          'Zkopírujte je do poznámek nebo do souboru, nebo obnovte z dřívější zálohy.',
+        ),
+      ],
+    );
+  }
+
+  List<Widget> _chooserActions() {
+    return [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Zrušit'),
+      ),
+      OutlinedButton(
+        onPressed: () => _choose(_BackupMode.restore),
+        child: const Text('Obnovit zálohu'),
+      ),
+      ElevatedButton(
+        autofocus: true,
+        onPressed: () => _choose(_BackupMode.backup),
+        child: const Text('Zálohovat akordy'),
+      ),
+    ];
+  }
+
+  Widget _backupContent() {
+    return switch (_step) {
+      1 => _backupStepOne(),
+      2 => _backupStepTwo(),
+      _ => _backupStepThree(),
+    };
+  }
+
+  Widget _backupStepOne() {
+    final library = ChordLibrary(
+      folders: myChordFolders,
+      chords: mySavedChords,
+    );
+    final empty = library.chords.isEmpty && library.folders.isEmpty;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(
+          empty
+              ? 'Zatím nemáte uložené žádné akordy. Záloha bude prázdná.'
+              : backupSummary(library),
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'Text zálohy se zkopíruje do schránky. Vložte ho do poznámek '
+          'nebo do souboru a uložte ho na bezpečném místě.',
+        ),
+        const SizedBox(height: 12),
+        const Text(
+          'Do zálohy se nezařazují lekce, protože se v aplikaci neukládají.',
+          style: TextStyle(fontSize: 13),
+        ),
+      ],
+    );
+  }
+
+  Widget _backupStepTwo() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        if (_error != null) ...[
+          _errorBox(_error!),
+          const SizedBox(height: 12),
+        ],
+        Text(_status.isEmpty ? 'Text zálohy je připravený.' : _status),
+        const SizedBox(height: 12),
+        Align(
+          alignment: Alignment.centerLeft,
+          child: TextButton.icon(
+            icon: const Icon(Icons.visibility),
+            label: Text(
+              _showBackupText ? 'Skrýt text zálohy' : 'Zobrazit text zálohy',
+            ),
+            onPressed: () => setState(() => _showBackupText = !_showBackupText),
+          ),
+        ),
+        if (_showBackupText)
+          SelectableText(
+            _backupText,
+            style: Theme.of(context).textTheme.bodySmall,
+          ),
+      ],
+    );
+  }
+
+  Widget _backupStepThree() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Uložte text zálohy někam, kde ho později najdete: poznámky, '
+          'e-mail, soubor nebo jiné bezpečné místo.',
+        ),
+        const SizedBox(height: 12),
+        const Text('Pokud zálohu ztratíte, nemůžete akordy obnovit.'),
+      ],
+    );
+  }
+
+  List<Widget> _backupActions() {
+    return switch (_step) {
+      1 => [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Zrušit'),
+          ),
+          ElevatedButton(
+            autofocus: true,
+            onPressed: _startBackup,
+            child: const Text('Zkopírovat zálohu'),
+          ),
+        ],
+      2 => [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Zrušit'),
+          ),
+          TextButton(
+            onPressed: _startBackup,
+            child: const Text('Zkopírovat znovu'),
+          ),
+          ElevatedButton(
+            autofocus: true,
+            onPressed: _nextBackupStep,
+            child: const Text('Pokračovat'),
+          ),
+        ],
+      _ => [
+          TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Zrušit'),
+          ),
+          ElevatedButton(
+            autofocus: true,
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Zavřít'),
+          ),
+        ],
+    };
+  }
+
+  Widget _restoreContent() {
+    if (_step == 2 && _parsedBackup == null) return _restoreStepOne();
+    return switch (_step) {
+      1 => _restoreStepOne(),
+      2 => _restoreStepTwo(),
+      _ => _restoreStepThree(),
+    };
+  }
+
+  Widget _restoreStepOne() {
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        const Text(
+          'Vložte do pole celý text zálohy. Pokud jste zálohu měli '
+          'v poznámkách, e-mailu nebo souboru, označte celý text '
+          'a zkopírujte ho.',
+        ),
+        const SizedBox(height: 12),
+        TextField(
+          controller: _restoreController,
+          autofocus: true,
+          minLines: 4,
+          maxLines: 8,
+          keyboardType: TextInputType.multiline,
+          decoration: InputDecoration(
+            labelText: 'Text zálohy',
+            hintText: 'Vložte sem text zálohy',
+            errorText: _error,
+            border: const OutlineInputBorder(),
+          ),
+          onChanged: (_) {
+            if (_error != null) setState(() => _error = null);
+          },
+        ),
+      ],
+    );
+  }
+
+  Widget _restoreStepTwo() {
+    final backup = _parsedBackup;
+    if (backup == null) return _restoreStepOne();
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(backupSummary(backup)),
+        const SizedBox(height: 12),
+        const Text(
+          'Obnova nahradí aktuální akordy a složky. '
+          'Tuto akci nemožné vrátit zpět.',
+        ),
+        if (_error != null) ...[
+          const SizedBox(height: 12),
+          _errorBox(_error!),
+        ],
+      ],
+    );
+  }
+
+  Widget _restoreStepThree() {
+    final backup = _parsedBackup;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      mainAxisSize: MainAxisSize.min,
+      children: [
+        Text(_status.isEmpty ? 'Data byla obnovena.' : _status),
+        const SizedBox(height: 12),
+        if (backup != null) Text(backupSummary(backup)),
+      ],
+    );
+  }
+
+  List<Widget> _restoreActions() {
+    if (_step == 1) {
+      return [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Zrušit'),
+        ),
+        ElevatedButton(
+          onPressed: _verifyRestore,
+          child: const Text('Ověřit'),
+        ),
+      ];
+    }
+    if (_step == 2) {
+      return [
+        TextButton(
+          autofocus: true,
+          onPressed: _backToRestoreInput,
+          child: const Text('Zpět'),
+        ),
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Zrušit'),
+        ),
+        ElevatedButton(
+          onPressed: _restore,
+          child: const Text('Obnovit'),
+        ),
+      ];
+    }
+    return [
+      TextButton(
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Zrušit'),
+      ),
+      ElevatedButton(
+        autofocus: true,
+        onPressed: () => Navigator.pop(context),
+        child: const Text('Zavřít'),
+      ),
+    ];
+  }
+
+  Widget _errorBox(String message) {
+    final scheme = Theme.of(context).colorScheme;
+    return Container(
+      width: double.infinity,
+      padding: const EdgeInsets.all(12),
+      decoration: BoxDecoration(
+        color: scheme.errorContainer,
+        borderRadius: BorderRadius.circular(8),
+      ),
+      child: Text(
+        message,
+        style: TextStyle(color: scheme.onErrorContainer),
+      ),
+    );
   }
 }
 
